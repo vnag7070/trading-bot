@@ -1,0 +1,68 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+.Python
+env/
+venv/
+.venv/
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Environment variables
+.env
+.env.*
+*.env
+
+# Logs
+logs/
+*.log
+
+# Data files (large CSVs, cached data)
+data/cache/
+*.csv
+*.parquet
+*.feather
+*.h5
+*.hdf5
+
+# Trained models (large binary files) and run outputs
+models/*.pkl
+models/*.joblib
+models/*.xgb
+models/*.json
+models/**/*.json
+models/saved/
+*.model
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Testing
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Secrets / Keys
+secrets.json
+credentials.json
+*.pem
+*.key
+
+# Backtest results (can be regenerated)
+backtest/results/
