@@ -13,7 +13,7 @@ from data.fetcher import MarketDataFetcher
 from data.features import FeatureEngineer
 from models.signal_model import SignalModel
 from core.regime import RegimeDetector
-from config.settings import RISK, BUY_THRESHOLD, SELL_THRESHOLD
+from config.settings import RISK
 
 
 @dataclass
@@ -48,6 +48,19 @@ class BacktestResults:
     sharpe_ratio: float = 0.0
     avg_days_held: float = 0.0
     trades: List[BacktestTrade] = field(default_factory=list)
+    expectancy_pct: float = 0.0
+    transaction_cost_drag_pct: float = 0.0
+
+
+@dataclass
+class BacktestConfig:
+    """Execution and validation assumptions for walk-forward simulation."""
+    signal_every_n_days: int = 1
+    min_history_bars: int = 200
+    max_holding_days: int = 20
+    allow_shorts: bool = False
+    commission_bps: float = 1.0
+    slippage_bps: float = 2.0
 
 
 class Backtester:
@@ -67,11 +80,12 @@ class Backtester:
         ticker: str,
         lookback_years: int = 2,
         portfolio_value: float = 100_000.0,
-        signal_every_n_days: int = 1,
+        config: Optional[BacktestConfig] = None,
     ) -> BacktestResults:
         """
         Run backtest for a ticker over lookback_years.
         """
+        config = config or BacktestConfig()
         logger.info(f"Starting backtest: {ticker} ({lookback_years}yr)")
 
         days = lookback_years * 365 + 100
@@ -96,7 +110,10 @@ class Backtester:
         entry_date = None
         position_size_pct = 0.0
 
-        min_start = 200  # Need at least 200 bars of history
+        min_start = config.min_history_bars
+        cost_bps = config.commission_bps + config.slippage_bps
+        cost_drag = 0.0
+        trade_signal = "BUY"
 
         for i in range(min_start, len(enriched)):
             row = enriched.iloc[i]
@@ -109,18 +126,33 @@ class Backtester:
                 exit_price = None
                 outcome = None
 
-                if current_price <= stop_loss:
-                    exit_price = stop_loss
-                    outcome = "STOP"
-                elif current_price >= target:
-                    exit_price = target
-                    outcome = "TARGET"
-                elif days_held >= 20:    # Force exit after 20 days
+                if trade_signal == "BUY":
+                    if current_price <= stop_loss:
+                        exit_price = stop_loss
+                        outcome = "STOP"
+                    elif current_price >= target:
+                        exit_price = target
+                        outcome = "TARGET"
+                else:
+                    if current_price >= stop_loss:
+                        exit_price = stop_loss
+                        outcome = "STOP"
+                    elif current_price <= target:
+                        exit_price = target
+                        outcome = "TARGET"
+                if exit_price is None and days_held >= config.max_holding_days:
                     exit_price = current_price
-                    outcome = "WIN" if current_price > entry_price else "LOSS"
+                    if trade_signal == "BUY":
+                        outcome = "WIN" if current_price > entry_price else "LOSS"
+                    else:
+                        outcome = "WIN" if current_price < entry_price else "LOSS"
 
                 if exit_price is not None:
-                    pnl_pct = (exit_price - entry_price) / entry_price
+                    direction = 1 if trade_signal == "BUY" else -1
+                    pnl_pct = ((exit_price - entry_price) / entry_price) * direction
+                    tx_cost_pct = 2 * (cost_bps / 10_000)
+                    pnl_pct -= tx_cost_pct
+                    cost_drag += tx_cost_pct
                     pnl_dollars = current_value * position_size_pct * pnl_pct
                     current_value += pnl_dollars
                     equity_curve.append(current_value)
@@ -133,7 +165,7 @@ class Backtester:
                         exit_price=exit_price,
                         stop_loss=stop_loss,
                         target_price=target,
-                        signal="BUY",
+                        signal=trade_signal,
                         outcome=outcome,
                         pnl_pct=round(pnl_pct, 4),
                         pnl_dollars=round(pnl_dollars, 2),
@@ -145,21 +177,31 @@ class Backtester:
                     continue
 
             # ── Generate signal (only when not in trade) ────────
-            if not in_trade and i % signal_every_n_days == 0:
-                hist_slice = enriched.iloc[:i]
+            if not in_trade and i % config.signal_every_n_days == 0:
                 features = enriched.iloc[i].to_dict()
 
                 signal, confidence = self.model.predict(features)
 
-                if signal == "BUY" and confidence >= RISK.min_confidence:
-                    atr = float(row.get("atr", current_price * 0.02))
-                    stop_loss = max(
-                        current_price - atr * RISK.atr_stop_multiplier,
-                        current_price * (1 - RISK.max_loss_pct)
-                    )
-                    target = current_price + (current_price - stop_loss) * RISK.min_risk_reward
+                is_long_setup = signal == "BUY"
+                is_short_setup = config.allow_shorts and signal == "SELL"
 
-                    stop_dist = current_price - stop_loss
+                if (is_long_setup or is_short_setup) and confidence >= RISK.min_confidence:
+                    atr = float(row.get("atr", current_price * 0.02))
+                    if is_long_setup:
+                        stop_loss = max(
+                            current_price - atr * RISK.atr_stop_multiplier,
+                            current_price * (1 - RISK.max_loss_pct)
+                        )
+                        target = current_price + (current_price - stop_loss) * RISK.min_risk_reward
+                        stop_dist = current_price - stop_loss
+                    else:
+                        stop_loss = min(
+                            current_price + atr * RISK.atr_stop_multiplier,
+                            current_price * (1 + RISK.max_loss_pct)
+                        )
+                        target = current_price - (stop_loss - current_price) * RISK.min_risk_reward
+                        stop_dist = stop_loss - current_price
+
                     stop_pct = stop_dist / current_price
                     position_size_pct = min(
                         (current_value * RISK.portfolio_risk_per_trade) /
@@ -171,9 +213,10 @@ class Backtester:
                     entry_idx = i
                     entry_price = current_price
                     entry_date = current_date
+                    trade_signal = "BUY" if is_long_setup else "SELL"
 
         # ── Compute metrics ──────────────────────────────────────
-        return self._compute_metrics(ticker, trades, equity_curve, portfolio_value)
+        return self._compute_metrics(ticker, trades, equity_curve, portfolio_value, cost_drag)
 
     def _compute_metrics(
         self,
@@ -181,6 +224,7 @@ class Backtester:
         trades: List[BacktestTrade],
         equity_curve: List[float],
         initial_value: float,
+        cost_drag: float = 0.0,
     ) -> BacktestResults:
         if not trades:
             return BacktestResults(ticker=ticker)
@@ -210,6 +254,7 @@ class Backtester:
         )
 
         total_return = (equity_curve[-1] - initial_value) / initial_value
+        expectancy = (win_rate * avg_win) + ((1 - win_rate) * avg_loss)
 
         results = BacktestResults(
             ticker=ticker,
@@ -225,6 +270,8 @@ class Backtester:
             sharpe_ratio=round(sharpe, 2),
             avg_days_held=round(np.mean([t.days_held for t in trades]), 1),
             trades=trades,
+            expectancy_pct=round(expectancy, 4),
+            transaction_cost_drag_pct=round(cost_drag, 4),
         )
 
         logger.info(
@@ -232,6 +279,8 @@ class Backtester:
             f"Trades: {results.total_trades} | Win Rate: {results.win_rate:.0%}\n"
             f"Avg Win: {results.avg_win_pct:.1%} | Avg Loss: {results.avg_loss_pct:.1%}\n"
             f"Profit Factor: {results.profit_factor:.2f}\n"
+            f"Expectancy: {results.expectancy_pct:.2%} per trade\n"
+            f"Tx Cost Drag: {results.transaction_cost_drag_pct:.2%}\n"
             f"Max Drawdown: {results.max_drawdown:.1%}\n"
             f"Total Return: {results.total_return_pct:.1%}\n"
             f"Sharpe Ratio: {results.sharpe_ratio:.2f}\n"

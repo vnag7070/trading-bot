@@ -11,9 +11,7 @@ Usage:
 """
 import sys
 import json
-import schedule
 import time
-import pytz
 from datetime import datetime
 from loguru import logger
 from typing import List
@@ -57,6 +55,12 @@ class TradingBot:
     # ─── MARKET HOURS CHECK ─────────────────────────────────────
     def is_market_open(self) -> bool:
         """Basic NYSE hours check (9:30-16:00 ET, Mon-Fri)."""
+        try:
+            import pytz
+        except ImportError:
+            logger.warning("pytz not installed; assuming market-open check is unavailable")
+            return True
+
         tz = pytz.timezone("America/New_York")
         now = datetime.now(tz)
 
@@ -149,7 +153,9 @@ class TradingBot:
             return
 
         enriched = engineer.compute_all(df)
-        model.train(enriched)
+        train_report = model.train(enriched)
+        if train_report:
+            logger.info(f"Training diagnostics: {train_report}")
 
         # Show feature importance
         importance = model.get_feature_importance()
@@ -284,6 +290,80 @@ class TradingBot:
             )
         print(f"{'='*90}\n")
 
+
+    def _parse_build_model_args(self, args: List[str]):
+        """Parse `build-model` args into tickers and ModelSpec kwargs."""
+        tickers = []
+        kwargs = {}
+        for arg in args:
+            if arg.startswith("--lookback="):
+                kwargs["lookback_years"] = int(arg.split("=", 1)[1])
+            elif arg.startswith("--forward-days="):
+                kwargs["forward_days"] = int(arg.split("=", 1)[1])
+            elif arg.startswith("--buy-threshold="):
+                kwargs["buy_label_threshold"] = float(arg.split("=", 1)[1])
+            elif arg.startswith("--sell-threshold="):
+                kwargs["sell_label_threshold"] = float(arg.split("=", 1)[1])
+            elif arg.startswith("--signal-step="):
+                kwargs["signal_every_n_days"] = int(arg.split("=", 1)[1])
+            elif arg.startswith("--max-hold="):
+                kwargs["max_holding_days"] = int(arg.split("=", 1)[1])
+            elif arg.startswith("--commission-bps="):
+                kwargs["commission_bps"] = float(arg.split("=", 1)[1])
+            elif arg.startswith("--slippage-bps="):
+                kwargs["slippage_bps"] = float(arg.split("=", 1)[1])
+            elif arg == "--allow-shorts":
+                kwargs["allow_shorts"] = True
+            else:
+                tickers.append(arg)
+
+        if not tickers:
+            tickers = APP.watchlist
+        return tickers, kwargs
+
+    # ─── MODEL BUILDER ─────────────────────────────────────────
+    def run_model_builder(self, args: List[str] = None):
+        """Run customizable end-to-end model build workflow."""
+        from core.model_workbench import ModelWorkbench, ModelSpec
+
+        args = args or []
+        tickers, spec_kwargs = self._parse_build_model_args(args)
+
+        workbench = ModelWorkbench()
+        spec = ModelSpec(tickers=tickers, **spec_kwargs)
+        report = workbench.build(spec)
+
+        print("\n" + "="*70)
+        print("MODEL BUILD REPORT")
+        print("="*70)
+        print(f"Tickers: {', '.join(tickers)}")
+        print(f"Training rows: {report['training_rows']}")
+        print(f"Feature count: {report['feature_count']}")
+        print(f"Leakage suspicious features: {len(report['leakage_report'].get('suspicious_features', []))}")
+        print(f"Train macro-F1: {report['training_report'].get('macro_f1', 'n/a')}")
+        print(f"Walk-forward folds: {report['walk_forward_validation'].get('fold_count', 0)}")
+        print("Backtest summary:")
+        for t, r in report['backtests'].items():
+            print(f"  {t}: trades={r['trades']}, win_rate={r['win_rate']:.0%}, return={r['total_return_pct']:.1%}, sharpe={r['sharpe']:.2f}")
+        print("="*70 + "\n")
+
+    # ─── WEB RESEARCH SNAPSHOT ─────────────────────────────────
+    def run_research_snapshot(self, query: str, symbols: List[str]):
+        """Generate quick citation-heavy web-grounded research snapshot."""
+        from research.web_snapshot import WebResearcher
+
+        symbols = symbols or APP.watchlist
+        researcher = WebResearcher()
+        snapshot = researcher.build_snapshot(query=query, symbols=symbols)
+        md = snapshot.to_markdown()
+
+        filename = f"logs/research_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
+        with open(filename, "w", encoding="utf-8") as f:
+            f.write(md)
+
+        print(md)
+        logger.info(f"Research snapshot saved to {filename}")
+
     # ─── BACKTEST ────────────────────────────────────────────────
     def run_backtest(self, watchlist: List[str] = None):
         """Run backtests on the watchlist."""
@@ -363,6 +443,12 @@ class TradingBot:
     # ─── SCHEDULER ──────────────────────────────────────────────
     def start_scheduler(self):
         """Start the daily scheduler."""
+        try:
+            import schedule
+        except ImportError:
+            logger.error("schedule package is required for `python main.py run`")
+            return
+
         signal_time = APP.signal_time
 
         schedule.every().monday.at(signal_time).do(self.run_daily_signals)
@@ -401,6 +487,8 @@ def main():
         print("  python main.py options    — Run options signals immediately")
         print("  python main.py backtest   — Run backtests")
         print("  python main.py train      — Train ML model")
+        print("  python main.py build-model [tickers...] [--lookback=3 --forward-days=5 --allow-shorts] — Build customizable model report")
+        print("  python main.py research <query> [symbols...] — Web-grounded research snapshot")
         print("  python main.py now NVDA SPY AAPL     — Run for specific tickers")
         print("  python main.py options NVDA AAPL     — Options for specific tickers\n")
         sys.exit(0)
@@ -425,6 +513,18 @@ def main():
     elif command == "train":
         ticker = sys.argv[2] if len(sys.argv) > 2 else "SPY"
         bot.train_model(ticker)
+
+    elif command == "build-model":
+        build_args = sys.argv[2:] if len(sys.argv) > 2 else []
+        bot.run_model_builder(build_args)
+
+    elif command == "research":
+        if len(sys.argv) < 3:
+            logger.error("Usage: python main.py research <query> [symbols...]")
+            sys.exit(1)
+        query = sys.argv[2]
+        symbols = sys.argv[3:] if len(sys.argv) > 3 else APP.watchlist
+        bot.run_research_snapshot(query, symbols)
 
     else:
         logger.error(f"Unknown command: {command}")

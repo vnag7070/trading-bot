@@ -7,7 +7,7 @@ import os
 import json
 import numpy as np
 import pandas as pd
-from typing import Tuple, Optional, List
+from typing import Tuple, Optional, List, Dict, Any
 from loguru import logger
 
 try:
@@ -17,8 +17,7 @@ except ImportError:
     XGB_AVAILABLE = False
 
 from sklearn.preprocessing import StandardScaler
-from sklearn.model_selection import TimeSeriesSplit
-from sklearn.metrics import classification_report
+from sklearn.metrics import classification_report, accuracy_score, f1_score
 from config.settings import MODEL_CFG, BUY_THRESHOLD, SELL_THRESHOLD
 
 
@@ -59,30 +58,48 @@ class SignalModel:
             self._load_model()
 
     # ─── TRAINING ────────────────────────────────────────────────
-    def prepare_labels(self, df: pd.DataFrame, forward_days: int = 5) -> pd.Series:
+    def prepare_labels(
+        self,
+        df: pd.DataFrame,
+        forward_days: int = 5,
+        buy_threshold: float = 0.02,
+        sell_threshold: float = -0.01,
+    ) -> pd.Series:
         """
         Generate labels from forward returns.
-        BUY=2 if forward return > 2%, SELL=0 if < -1%, else HOLD=1.
+        BUY=2 if forward return > buy_threshold,
+        SELL=0 if < sell_threshold, else HOLD=1.
         """
         fwd_return = df["close"].pct_change(forward_days).shift(-forward_days)
 
-        labels = pd.Series(1, index=df.index)   # default HOLD
-        labels[fwd_return > 0.02] = 2            # BUY
-        labels[fwd_return < -0.01] = 0           # SELL
+        labels = pd.Series(1, index=df.index)
+        labels[fwd_return > buy_threshold] = 2
+        labels[fwd_return < sell_threshold] = 0
         return labels
 
-    def train(self, df: pd.DataFrame):
-        """Train XGBoost on historical feature data."""
+    def train(
+        self,
+        df: pd.DataFrame,
+        forward_days: int = 5,
+        buy_threshold: float = 0.02,
+        sell_threshold: float = -0.01,
+    ) -> Dict[str, Any]:
+        """Train XGBoost on historical feature data and return diagnostics."""
         if not XGB_AVAILABLE:
             logger.warning("XGBoost not available — using rule-based scoring only")
-            return
+            return {"trained": False, "reason": "xgboost_unavailable"}
 
         available_cols = [c for c in self.feature_cols if c in df.columns]
         if len(available_cols) < 10:
             logger.error("Insufficient feature columns for training")
-            return
+            return {"trained": False, "reason": "insufficient_features"}
 
-        labels = self.prepare_labels(df)
+        labels = self.prepare_labels(
+            df,
+            forward_days=forward_days,
+            buy_threshold=buy_threshold,
+            sell_threshold=sell_threshold,
+        )
         X = df[available_cols].copy()
         y = labels
 
@@ -93,7 +110,7 @@ class SignalModel:
 
         if len(X) < MODEL_CFG.min_train_samples:
             logger.warning(f"Only {len(X)} samples — need {MODEL_CFG.min_train_samples}+")
-            return
+            return {"trained": False, "reason": "insufficient_samples", "samples": int(len(X))}
 
         # Time-series split (no data leakage)
         split_idx = int(len(X) * MODEL_CFG.train_test_split)
@@ -124,11 +141,25 @@ class SignalModel:
         y_pred = self.model.predict(X_test_scaled)
         report = classification_report(y_test, y_pred,
                                         target_names=["SELL", "HOLD", "BUY"])
+        acc = float(accuracy_score(y_test, y_pred))
+        macro_f1 = float(f1_score(y_test, y_pred, average="macro"))
         logger.info(f"Model trained:\n{report}")
 
         self.feature_cols = available_cols
         self.is_trained = True
         self._save_model()
+
+        return {
+            "trained": True,
+            "samples": int(len(X)),
+            "train_samples": int(len(X_train)),
+            "test_samples": int(len(X_test)),
+            "accuracy": round(acc, 4),
+            "macro_f1": round(macro_f1, 4),
+            "forward_days": forward_days,
+            "buy_threshold": buy_threshold,
+            "sell_threshold": sell_threshold,
+        }
 
     # ─── PREDICTION ──────────────────────────────────────────────
     def predict(self, features: dict) -> Tuple[str, float]:

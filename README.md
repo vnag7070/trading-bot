@@ -36,6 +36,9 @@ trading_bot/
 pip install -r requirements.txt
 ```
 
+> Notes:
+- `schedule` is only required for `python main.py run` (scheduler mode).
+
 ### 2. Configure environment
 ```bash
 cp .env.example .env
@@ -68,6 +71,8 @@ python main.py run
 | `python main.py now NVDA SPY` | Run for specific tickers |
 | `python main.py backtest` | Backtest watchlist |
 | `python main.py train SPY` | Train ML model on ticker |
+| `python main.py build-model SPY NVDA --lookback=4 --allow-shorts` | Build customizable model report with diagnostics |
+| `python main.py research "semiconductor cycle" NVDA SMH` | Web-grounded research snapshot with source links |
 
 ---
 
@@ -196,6 +201,43 @@ Edit `config/settings.py` → set `dry_run = False`
 Add order execution in `core/signal_engine.py` using `alpaca-trade-api`
 
 ---
+
+
+## Advanced Model Workbench
+
+The repository now includes a **model workbench** that automates the full lifecycle:
+
+1. Strategy idea/spec (tickers + execution assumptions)
+2. Feature engineering from OHLCV
+3. Model training (XGBoost/rule fallback)
+4. Leakage checks (feature-vs-forward-return sanity scan)
+5. Walk-forward backtest with transaction cost assumptions
+6. Diagnostic report persisted to `logs/model_build_report.json`
+
+Run it with:
+```bash
+python main.py build-model SPY NVDA AAPL
+```
+
+## Web-Grounded Research Snapshots
+
+Generate quick citation-heavy research briefs with live quote context:
+
+```bash
+python main.py research "ai infrastructure trade" NVDA AMD QQQ
+```
+
+The snapshot is printed and saved as markdown under `logs/research_*.md`.
+
+
+## Gaps & Next Features
+
+High-impact additions still worth implementing:
+- Portfolio-level optimizer (correlation-aware position caps across signals).
+- Purged CV + embargo for stricter leakage control in model evaluation.
+- Realistic execution simulator (partial fills, gap-through stop logic, spread by volatility regime).
+- Regime-specific models (separate bull/bear classifiers with meta-router).
+- Factor attribution and turnover analytics for strategy explainability.
 
 ## Disclaimer
 
